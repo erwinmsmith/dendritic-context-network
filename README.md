@@ -116,12 +116,16 @@ The block returns $R+g_2\odot y$. After the last block, the model discards the t
 
 [`TinyLanguageModel`](src/dcn/transformer.py) illustrates the LLM integration in a small causal decoder. Each block computes $A=\mathrm{CausalAttention}(\mathrm{LN}_1(H))$. For neuron $i$, let $g$ denote its somatic group and $r$ its dendritic group.
 
+The dendritic update rate interpolates between two learned mixing coefficients.
+
 $$
-\begin{aligned}
-x_i &= \mathrm{LN}_2(H+\eta_g A),\\
-\mu_i &= (1-\lambda_{d,i})\mu_{r,\mathrm{slow}}+\lambda_{d,i}\mu_{r,\mathrm{fast}},\\
-c_i &= \mathrm{LN}_{\mathrm{no\ affine}}(A+\mu_i H).
-\end{aligned}
+\mu_i=(1-\lambda_{d,i})\mu_{r,\mathrm{slow}}+\lambda_{d,i}\mu_{r,\mathrm{fast}}.
+$$
+
+The soma uses the block's second layer normalization. The dendrite uses layer normalization without an affine transformation.
+
+$$
+x_i=\mathrm{LN} _2(H+\eta_g A),\qquad c_i=\mathrm{LN} _{\mathrm{no\ affine}}(A+\mu_i H).
 $$
 
 The 64 somatic coefficients start at one. Both endpoints of each of the 32 dendritic groups start at zero. Initially the soma reads the normalized attention residual and the dendrite reads normalized attention. As the endpoints are learned, the same rate that governs dendritic memory also controls the contribution of local information.

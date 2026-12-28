@@ -63,7 +63,7 @@ Both Transformer adapters use `DCNFeedForward`. It retains the two state updates
 
 $$
 \begin{aligned}
-u_t &= W_s x_t+b_s,\qquad v_t=\operatorname{SiLU}(W_d c_t+b_d),\\
+u_t &= W_s x_t+b_s,\qquad v_t=\mathrm{SiLU}(W_d c_t+b_d),\\
 z_t &= \alpha\odot s_t+\beta\odot d_t+\gamma\odot s_t\odot v_t+b,\\
 y_t &= W_o z_t+b_o.
 \end{aligned}
@@ -99,7 +99,7 @@ Both reference models use four blocks, a model width of 128, four attention head
 
 [`TinyDiffusionTransformer`](src/dcn/diffusion.py) takes a noisy $32\times32$ image, a diffusion timestep $\tau$, and a class label. A fixed Gaussian patch prior whitens each $4\times4$ patch. The model embeds the patches, adds learned positions, and prepends time and class tokens. Their summed embedding drives the shift, scale, and gates in each adaLN-Zero block.
 
-1. Form the gated residual $R=H+g_1\odot A$ and the conditioned input $X=(1+a_2)\odot\operatorname{LN}(R)+b_2$.
+1. Form the gated residual $R=H+g_1\odot A$ and the conditioned input $X=(1+a_2)\odot\mathrm{LN}(R)+b_2$.
 2. Assign a context $C$ to each neuron. Half use normalized attention. The other half split evenly across the north, south, west, and east neighbors of $X$. The grid replicates border values. Both condition positions always use attention.
 3. Split $X$ and $C$ into channel halves. Rotate each pair using learned angles $p,q$ and a fixed sign pattern $\sigma_i$ for neuron $i$. These elementwise rotations let each compartment read both sources.
 
@@ -114,13 +114,13 @@ The block returns $R+g_2\odot y$. After the last block, the model discards the t
 
 ### Decoder-only language model
 
-[`TinyLanguageModel`](src/dcn/transformer.py) illustrates the LLM integration in a small causal decoder. Each block computes $A=\operatorname{CausalAttention}(\operatorname{LN}_1(H))$. For neuron $i$, let $g$ denote its somatic group and $r$ its dendritic group.
+[`TinyLanguageModel`](src/dcn/transformer.py) illustrates the LLM integration in a small causal decoder. Each block computes $A=\mathrm{CausalAttention}(\mathrm{LN}_1(H))$. For neuron $i$, let $g$ denote its somatic group and $r$ its dendritic group.
 
 $$
 \begin{aligned}
-x_i &= \operatorname{LN}_2(H+\eta_g A),\\
+x_i &= \mathrm{LN}_2(H+\eta_g A),\\
 \mu_i &= (1-\lambda_{d,i})\mu_{r,\mathrm{slow}}+\lambda_{d,i}\mu_{r,\mathrm{fast}},\\
-c_i &= \operatorname{LN}_{\mathrm{no\ affine}}(A+\mu_i H).
+c_i &= \mathrm{LN}_{\mathrm{no\ affine}}(A+\mu_i H).
 \end{aligned}
 $$
 

@@ -1,0 +1,14 @@
+{
+  "steps": 1000000,
+  "rollout_steps": 128,
+  "batch_size": 256,
+  "ppo_epochs": 10,
+  "hidden": [
+    64,
+    64
+  ],
+  "model": "dcn",
+  "eval_episodes": 10,
+  "seed": 0,
+  "device": "cpu"
+}

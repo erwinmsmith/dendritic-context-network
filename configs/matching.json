@@ -1,0 +1,20 @@
+{
+  "suite": "matching",
+  "model": "dcn",
+  "parameter_budget": 20000,
+  "hidden": [
+    64,
+    64
+  ],
+  "batch_size": 32,
+  "dt": 100,
+  "cue": "full",
+  "lambda_s": 0.5,
+  "lambda_d": 0.2,
+  "lr": 0.001,
+  "eval_every": 100,
+  "eval_trials": 100,
+  "test_trials": 500,
+  "steps": 3000,
+  "stress_tests": true
+}

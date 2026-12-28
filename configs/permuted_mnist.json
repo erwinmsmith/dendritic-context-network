@@ -1,0 +1,18 @@
+{
+  "model": "dcn",
+  "tasks": 10,
+  "epochs": 1,
+  "parameter_budget": 200000,
+  "hidden": [
+    195,
+    195
+  ],
+  "batch_size": 128,
+  "presentation_steps": 4,
+  "preferred_tasks": 2,
+  "sharp_preferences": true,
+  "optimizer": "adam",
+  "adam_eps": 0.0003,
+  "context_lr_scale": 0.1,
+  "lr": 0.0003
+}

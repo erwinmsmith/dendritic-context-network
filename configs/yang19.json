@@ -1,0 +1,23 @@
+{
+  "suite": "yang19",
+  "model": "dcn",
+  "parameter_budget": 20000,
+  "hidden": [
+    64,
+    64
+  ],
+  "batch_size": 32,
+  "dt": 100,
+  "cue": "full",
+  "lambda_s": 0.3,
+  "soma_init_halfspan": 0.2,
+  "lambda_d": 0.2,
+  "lr": 0.002,
+  "eval_every": 500,
+  "eval_trials": 100,
+  "test_trials": 500,
+  "early_stop_patience": 6,
+  "early_stop_delta": 0.002,
+  "steps": 100000,
+  "stress_tests": true
+}

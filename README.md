@@ -4,7 +4,7 @@ A Dendritic Context Network (DCN) gives each neuron two inputs. The **soma** rec
 
 This PyTorch implementation includes a two-compartment neuron, a recurrent network, and a shared feed-forward module for two Transformer architectures. A class-conditional diffusion Transformer (DiT) uses attention and neighboring patches as context. A decoder-only language model mixes causal attention with the local residual stream.
 
-[Data preparation](docs/datasets.md) · [Neuron implementation](src/dcn/model.py) · [Transformer blocks](src/dcn/transformer.py) · [Diffusion and sampling](src/dcn/diffusion.py) · [Training](benchmarks/train.py)
+[Data preparation](docs/datasets.md) · [Neuron implementation](src/dcn/model.py) · [Transformer blocks](src/dcn/transformer.py) · [Diffusion and sampling](src/dcn/diffusion.py) · [Fused inference](#fused-inference) · [Training](benchmarks/train.py)
 
 ## Quick start
 
@@ -154,7 +154,72 @@ To adapt an existing backbone, keep its attention and residual paths. Use `Trans
 
 - The number of heads must divide the model width. The text hidden size must be a multiple of 64.
 - The image model width must be a power of two of at least 2. The hidden size must be divisible by both the width and 8. The patch grid must be square.
-- The language model processes the entire prefix per call. Incremental decoding would require caching the two compartment states per layer alongside the attention keys and values.
+- A regular language model call processes the entire prefix. Use `TokenCache` below to reuse the attention keys and values and both compartment states.
+
+## Fused inference
+
+[`optimize`](src/dcn/inference.py) creates a frozen evaluation copy of a trained `TinyLanguageModel` or `TinyDiffusionTransformer`. Load the original checkpoint first, move the model to the target device and convert it once. The original model stays available for training. Both compartment states and the instantaneous gain are preserved. Fusion targets latency by reducing GPU kernel launches and intermediate tensor writes. Peak memory can increase, particularly if both copies stay on the GPU.
+
+| Backend | Use | Execution |
+|---|---|---|
+| `packed` (default) | Full text, cached text or image denoising | PyTorch on CPU or CUDA. Precompute input mixing coefficients and pack the two projections. |
+| `scan` | Full text or a single DiT denoising call | CUDA. Run the packed projections, then fuse SiLU, both parallel scans and the gain in one kernel per block. |
+| `decode` | One new token per sequence with `TokenCache` | CUDA. Prefill in PyTorch, then fuse input mixing, normalization, both projections, state updates and gain in one kernel per block. |
+
+Use FP32 with autocast disabled. The [Triton kernels](src/dcn/_triton.py) target the reference width of 128 and hidden size of 512. The scan kernel accepts 1–256 positions, including the DiT's 66 positions. Attention and the output projection run separately. The first call for a new kernel shape includes compilation time.
+
+For `packed`, the base install is sufficient. For CUDA, install a compatible CUDA build of PyTorch on Linux, then run the following from the repository root. The kernels were tested on an RTX 4090 D with PyTorch 2.12.1+cu130 and Triton 3.7.1.
+
+```bash
+python -m pip install -e '.[inference,dev]'
+python -m pytest -q tests/test_inference.py
+```
+
+### Decode a prompt and reuse the cache
+
+This example uses random weights and token IDs to check equivalence. For a trained model, construct it with the training vocabulary size and context length, then call `lm.load_state_dict(torch.load("runs/story_rules/best.pt", map_location="cpu", weights_only=True)["model"])` before conversion.
+
+```python
+import torch
+from dcn import TinyLanguageModel
+from dcn.inference import TokenCache, optimize
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+lm = TinyLanguageModel(vocab_size=4100).eval().to(device)
+decoder = optimize(lm, "decode" if device == "cuda" else "packed")
+cache = TokenCache(decoder)
+prompt = torch.randint(1, 4100, (2, 16), device=device)
+
+with torch.inference_mode():
+    logits = cache(prompt)                      # [batch, 1, vocab_size]
+    token = logits.argmax(dim=-1)               # [batch, 1]
+    logits = cache(token)                       # only the new token
+    reference = lm(torch.cat((prompt, token), dim=1))[:, -1:]
+    torch.testing.assert_close(logits, reference, atol=3e-4, rtol=1e-4)
+cache.clear()
+```
+
+Use one cache per independent batch of equal-length, unpadded prompts. After the first call, pass exactly one token per sequence in the same batch order. The prefix and all appended tokens must fit the model's context length. Call `clear()` before starting a new batch. Calling `decoder(tokens)` directly recomputes the full prefix and bypasses the incremental kernel.
+
+### Score a full sequence or denoise an image
+
+```python
+import torch
+from dcn import TinyDiffusionTransformer, TinyLanguageModel
+from dcn.inference import optimize
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+backend = "scan" if device == "cuda" else "packed"
+lm = optimize(TinyLanguageModel(vocab_size=4100).to(device), backend)
+dit = optimize(TinyDiffusionTransformer().to(device), backend)
+
+with torch.inference_mode():
+    logits = lm(torch.randint(1, 4100, (2, 256), device=device))
+    noisy = torch.randn(2, 3, 32, 32, device=device)
+    eps = dit(noisy, torch.tensor([4, 30], device=device), torch.tensor([1, 8], device=device))
+```
+
+The converted DiT also works with `sample_images`. Its two states reset at each denoising call. For deployment, retain just the converted model and rebuild it whenever the training weights change.
 
 ## Training and evaluation
 

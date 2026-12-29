@@ -11,6 +11,7 @@ requires-python = ">=3.11"
 dependencies = ["torch>=2.6,<3", "numpy>=1.26,<3"]
 
 [project.optional-dependencies]
+inference = ["triton>=3.2,<4; sys_platform == 'linux'"]
 cognitive = ["neurogym==2.2.0"]
 mnist = ["torchvision>=0.21,<1"]
 generation = [

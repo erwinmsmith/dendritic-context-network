@@ -12,7 +12,7 @@ from torch.utils.data import DataLoader
 from dcn import cosine_schedule, sample_images
 
 from .datasets import IMAGES, digest, verify
-from .train import build_model
+from .train import read_checkpoint, restore_model
 
 WEIGHTS = "6726825d0af5f729cebd5821db510b11b1cfad8faad88a03f1befd49fb9129b2"
 
@@ -56,6 +56,25 @@ def rgb(batch):
     return batch.repeat(1, 3, 1, 1) if batch.shape[1] == 1 else batch
 
 
+def reference_manifest(run, checkpoint, root):
+    """Check the prepared split against either current or archived training records."""
+    info = verify(root)
+    expected = checkpoint.get("data_files")
+    if expected is None:
+        expected = json.loads((run / "dataset_manifest.json").read_text())["files"]
+        # Older CIFAR runs also hashed the raw download. The current preparation
+        # records the extracted batches, labels and split indices instead.
+        if checkpoint["config"]["dataset"] == "cifar10":
+            archive = "cifar-10-python.tar.gz"
+            if archive not in info["files"]:
+                expected.pop(archive, None)
+    if not expected or expected != info["files"]:
+        raise ValueError("Reference data differs from training data")
+    info.setdefault("classes", 10)
+    info.setdefault("channels", 3)
+    return info
+
+
 def reference(root, name, classes):
     if name == "cifar10":
         from torchvision.datasets import CIFAR10
@@ -85,20 +104,14 @@ def main():
     torch.set_num_threads(2)
     torch.manual_seed(8042)
     np.random.seed(8042)
-    checkpoint = torch.load(args.run / "best.pt", map_location="cpu", weights_only=True)
+    checkpoint = read_checkpoint(args.run)
     config = checkpoint["config"]
     name = config["dataset"]
     if name not in IMAGES:
         parser.error("Expected a DiT checkpoint")
     root = Path(args.data or config["data"]) / name
-    info = verify(root)
-    if checkpoint["data_files"] != info["files"]:
-        raise ValueError("Reference data differs from training data")
-    info.setdefault("classes", 10)
-    info.setdefault("channels", 3)
-    model = build_model(name, info).to(args.device)
-    model.load_state_dict(checkpoint["model"])
-    model.eval()
+    info = reference_manifest(args.run, checkpoint, root)
+    model = restore_model(checkpoint, info).to(args.device)
 
     weight = Path(torch.hub.get_dir()) / "checkpoints/weights-inception-2015-12-05-6726825d.pth"
     if weight.is_file() and digest(weight) != WEIGHTS:
@@ -128,6 +141,7 @@ def main():
         return torch.cat([net(rgb(x).to(args.device)).cpu() for x in images.split(50)])
 
     metrics = {
+        "ffn_type": config["ffn_type"],
         "fid": frechet(features(real), features(fake)),
         "kid_mean": mean.item(),
         "kid_subset_std": std.item(),

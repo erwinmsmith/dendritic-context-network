@@ -1,9 +1,10 @@
-"""Train a DCN Transformer on a prepared dataset or the synthetic rule task."""
+"""Train a DCN, SwiGLU or Spline KAN Transformer on a prepared dataset or the synthetic rule task."""
 
 import argparse
 import json
 import math
 from itertools import count as step_counter
+from pathlib import Path, PosixPath
 
 import torch
 from torch.nn import functional as F
@@ -12,6 +13,16 @@ from dcn import TinyDiffusionTransformer, TinyLanguageModel, add_noise, cosine_s
 
 from .common import positive, prepare_run, record, seed_all
 from .datasets import IMAGES, LANGUAGES, build_loaders
+from .neuron_baselines import SwiGLU
+from .standard_kan import KANLayer, spline_ffn
+
+
+def swiglu_ffn(width, hidden):
+    return SwiGLU(width, hidden, output_size=width)
+
+
+# Widths chosen to match the four-block, width-128 DCN parameter budget.
+FFNS = {"dcn": (512, None), "swiglu": (523, swiglu_ffn), "spline-kan": (87, spline_ffn)}
 
 
 class EarlyStopping:
@@ -82,15 +93,54 @@ def evaluate(model, loader, args, alpha_bar, *, limit, seed):
     return result
 
 
-def build_model(dataset, manifest):
+def build_model(dataset, manifest, ffn_type="dcn"):
+    """Build the paper configuration. Single-input controls have no DCN adapters."""
+    if ffn_type not in FFNS:
+        raise ValueError(f"Unknown Transformer FFN: {ffn_type}")
+    hidden, factory = FFNS[ffn_type]
     if dataset in IMAGES:
-        return TinyDiffusionTransformer(classes=manifest["classes"], channels=manifest["channels"])
-    return TinyLanguageModel(manifest["vocab_size"], length=manifest["length"])
+        return TinyDiffusionTransformer(
+            classes=manifest["classes"], channels=manifest["channels"], hidden=hidden, ffn_factory=factory
+        )
+    return TinyLanguageModel(
+        manifest["vocab_size"],
+        length=manifest["length"],
+        hidden=hidden,
+        embedding_dropout=0.2 if ffn_type == "dcn" else 0.0,
+        ffn_factory=factory,
+    )
+
+
+def read_checkpoint(run):
+    """Read a benchmark best.pt, including the original six-seed single-input runs."""
+    # The experiment archive stored the data root as a PosixPath in config.
+    with torch.serialization.safe_globals([PosixPath]):
+        checkpoint = torch.load(Path(run) / "best.pt", map_location="cpu", weights_only=True)
+    config = checkpoint["config"]
+    # Before --model was added, this trainer only produced DCN checkpoints.
+    kind = config.setdefault("ffn_type", "dcn")
+    if kind not in FFNS or config.get("ffn_hidden", FFNS[kind][0]) != FFNS[kind][0]:
+        raise ValueError("Checkpoint does not match a supported benchmark FFN and width")
+    if config["dataset"] == "standard" and config["task"] == "image":
+        config["dataset"] = "cifar10"
+    return checkpoint
+
+
+def restore_model(checkpoint, manifest):
+    config = checkpoint["config"]
+    model = build_model(config["dataset"], manifest, config["ffn_type"])
+    model.load_state_dict(checkpoint["model"], strict=True)
+    return model.eval()
+
+
+def grid_update_due(step):
+    return 0 < step <= 2000 and step % 200 == 0
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", choices=(*IMAGES, *LANGUAGES, "rule_bridge"))
+    parser.add_argument("--model", "--ffn-type", dest="ffn_type", choices=FFNS, default="dcn")
     parser.add_argument("--data", default="data")
     parser.add_argument("--out", help="New directory for best.pt and metrics")
     parser.add_argument(
@@ -114,8 +164,12 @@ def main():
     args.early_stop_patience, args.early_stop_min_delta = 12, 0.001
     seed_all(args.seed, threads=2)
     train, validation, test, manifest = build_loaders(args.data, args.dataset, args.batch_size, args.seed)
-    model = build_model(args.dataset, manifest).to(args.device)
-    path = prepare_run(args, args.dataset)
+    model = build_model(args.dataset, manifest, args.ffn_type).to(args.device)
+    args.ffn_hidden = FFNS[args.ffn_type][0]
+    args.embedding_dropout = getattr(model, "embedding_dropout", 0.0)
+    args.image_precondition = "patch" if image and model.prior is not None else "none"
+    spline_layers = [m for m in model.modules() if isinstance(m, KANLayer)]
+    path = prepare_run(args, f"{args.dataset}-{args.ffn_type}")
     print(f"Output directory: {path}", flush=True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
@@ -153,6 +207,10 @@ def main():
         if step <= warmup:
             for group in optimizer.param_groups:
                 group["lr"] = args.lr * step / warmup
+        regrid = bool(spline_layers) and grid_update_due(step)
+        if regrid:
+            for layer in spline_layers:
+                layer.capture = True
         total, n = loss_for_batch(model, batch, args, generator, alpha_bar)
         loss = total / n
         if not torch.isfinite(loss):
@@ -160,6 +218,10 @@ def main():
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
         optimizer.step()
+        if regrid:
+            for layer in spline_layers:
+                layer.update_grid(optimizer)
+            record(path, {"stage": "grid", "step": step, "source": "train"})
         lr = optimizer.param_groups[0]["lr"]
         if step == 1 or step % 100 == 0:
             record(path, {"stage": "train", "step": step, "loss": loss.item(), "lr": lr})
@@ -190,6 +252,8 @@ def main():
     metrics = evaluate(model, test, args, alpha_bar, limit=args.eval_batches, seed=9002)
     result = {
         "dataset": args.dataset,
+        "ffn_type": args.ffn_type,
+        "ffn_hidden": args.ffn_hidden,
         "step": step,
         "best_step": checkpoint["step"],
         "stop_reason": "validation_plateau" if stop else "step_cap",

@@ -48,7 +48,7 @@ CIFAR and SVHN retain their original $32\times32$ RGB pixels. Pad each $28\times
 
 ### Diffusion target
 
-For each image, draw a diffusion timestep uniformly from a 100-step cosine schedule and draw independent Gaussian noise $\epsilon$. Given the noisy image, timestep, and class, predict $\epsilon$ using mean squared error over pixels and channels. [`PatchNoisePrior`](../src/dcn/diffusion.py) performs patch whitening and residual decoding inside the model. It uses fixed spatial and channel correlations, with a single-channel covariance for grayscale data. No dataset statistics are fitted.
+For each image, draw a diffusion timestep uniformly from a 100-step cosine schedule and draw independent Gaussian noise $\epsilon$. Given the noisy image, timestep, and class, predict $\epsilon$ using mean squared error over pixels and channels. The DCN model uses [`PatchNoisePrior`](../src/dcn/diffusion.py) for patch whitening and residual decoding. It uses fixed spatial and channel correlations, with a single-channel covariance for grayscale data. No dataset statistics are fitted. The SwiGLU and Spline KAN baselines project the noisy patches directly and predict the full noise tensor. All three models retain the class and time tokens and adaptive layer normalization.
 
 ### Image quality metrics
 
@@ -56,7 +56,7 @@ For each image, draw a diffusion timestep uniformly from a 100-step cosine sched
 python -m benchmarks.quality runs/svhn --data data
 ```
 
-The evaluator restores `best.pt`. On first use, TorchMetrics and torch-fidelity obtain the Inception-v3 feature weights. For offline evaluation, place `weights-inception-2015-12-05-6726825d.pth` under the `checkpoints/` subdirectory of `torch.hub.get_dir()`. The [evaluator](../benchmarks/quality.py) contains the expected SHA-256 digest.
+The evaluator restores the architecture and weights from `best.pt` and verifies the prepared data against the training record. On first use, TorchMetrics and torch-fidelity obtain the Inception-v3 feature weights. For offline evaluation, place `weights-inception-2015-12-05-6726825d.pth` under the `checkpoints/` subdirectory of `torch.hub.get_dir()`. The [evaluator](../benchmarks/quality.py) contains the expected SHA-256 digest.
 
 - **MSE** uses the complete test split. Validation and test noise use seeds 9001 and 9002, respectively.
 - **FID and KID** use the same 1,000 generated images and 1,000 reference images. The reference set draws an equal number per class from the official test split with seed 1729. Generated labels cycle through classes. Sampling uses seed 8042, batches of 20, and 100 ancestral DDPM steps with a clipped clean-image estimate, no guidance, and no exponential moving average.

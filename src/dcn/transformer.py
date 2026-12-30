@@ -171,16 +171,19 @@ def grouped_projection(base, extra, mix, projection, *, scale=None, shift=None, 
 
 
 class TransformerBlock(nn.Module):
-    """Use causal=True for text or causal=False for time/label-prefixed image patches."""
+    """DCN by default. An optional FFN factory builds a single-input baseline per block."""
 
-    def __init__(self, width=128, heads=4, *, causal, hidden=512):
+    def __init__(self, width=128, heads=4, *, causal, hidden=512, ffn_factory=None):
         super().__init__()
         if min(width, heads, hidden) < 1:
             raise ValueError("width, heads and hidden must be positive")
         self.norm1 = nn.LayerNorm(width, elementwise_affine=causal)
         self.norm2 = nn.LayerNorm(width, elementwise_affine=causal)
         self.attn = Attention(width, heads, causal)
-        if causal:
+        self.single_input = ffn_factory is not None
+        if self.single_input:
+            self.ffn = ffn_factory(width, hidden)
+        elif causal:
             if hidden % 64:
                 raise ValueError("Text DCN width must be divisible by 64")
             self.eta = nn.Parameter(torch.ones(64))
@@ -190,7 +193,8 @@ class TransformerBlock(nn.Module):
                 raise ValueError("Use even image widths and a DCN width divisible by 8")
             self.theta = nn.Parameter(torch.full((width,), math.pi / 4))
             self.register_buffer("input_signs", channel_signs(hidden, width // 2), persistent=False)
-        self.ffn = DCNFeedForward(width, hidden)
+        if not self.single_input:
+            self.ffn = DCNFeedForward(width, hidden)
         self.condition = None
         if not causal:
             self.condition = nn.Sequential(nn.SiLU(), nn.Linear(width, 6 * width))
@@ -222,26 +226,42 @@ class TransformerBlock(nn.Module):
         inputs = directional_projections(x, c, s, d, layer.soma.bias, layer.dendrite.bias)
         return self.ffn.from_projections(*inputs)
 
+    def text_residual(self, h, attention):
+        residual = h + attention
+        if self.single_input:
+            return residual + self.ffn(self.norm2(residual))
+        return residual + self.text_ffn(h, attention)
+
     def forward(self, h, context=None):
         if self.condition is None:
             if context is not None:
                 raise ValueError("Causal blocks derive context from their own attention")
             attention = self.attn(self.norm1(h))
-            return h + attention + self.text_ffn(h, attention)
+            return self.text_residual(h, attention)
         if context is None:
             raise ValueError("Image blocks need a combined time and class embedding")
         shift1, scale1, gate1, shift2, scale2, gate2 = self.condition(context).unsqueeze(1).chunk(6, -1)
         attention = self.attn(self.norm1(h) * (1 + scale1) + shift1)
         h = h + gate1 * attention
         x = self.norm2(h) * (1 + scale2) + shift2
-        return h + gate2 * self.image_ffn(x, attention)
+        update = self.ffn(x) if self.single_input else self.image_ffn(x, attention)
+        return h + gate2 * update
 
 
 class TinyLanguageModel(nn.Module):
     """Decoder-only language model. Input [B,T], output [B,T,vocab_size]."""
 
     def __init__(
-        self, vocab_size, width=128, layers=4, heads=4, length=256, hidden=512, embedding_dropout=0.2
+        self,
+        vocab_size,
+        width=128,
+        layers=4,
+        heads=4,
+        length=256,
+        hidden=512,
+        embedding_dropout=0.2,
+        *,
+        ffn_factory=None,
     ):
         super().__init__()
         if min(vocab_size, layers, length) < 1:
@@ -253,7 +273,10 @@ class TinyLanguageModel(nn.Module):
         self.embedding = nn.Embedding(vocab_size, width)
         self.position = nn.Parameter(torch.zeros(1, length, width))
         self.blocks = nn.ModuleList(
-            [TransformerBlock(width, heads, causal=True, hidden=hidden) for _ in range(layers)]
+            [
+                TransformerBlock(width, heads, causal=True, hidden=hidden, ffn_factory=ffn_factory)
+                for _ in range(layers)
+            ]
         )
         self.norm = nn.LayerNorm(width)
         self.readout = nn.Linear(width, vocab_size, bias=False)

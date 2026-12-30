@@ -1,4 +1,4 @@
-"""Neuron-level comparison cells for the fixed-budget toy benchmarks."""
+"""Sequence comparison cells and the shared single-input SwiGLU operation."""
 
 import math
 
@@ -34,6 +34,8 @@ class FiLM(nn.Module):
 
 
 class SwiGLU(nn.Module):
+    """Gate and value are bias-free projections of the same input tensor."""
+
     def __init__(self, inputs, width, output_size=None):
         super().__init__()
         self.branches = nn.Linear(inputs, 2 * width, bias=False)
@@ -45,7 +47,7 @@ class SwiGLU(nn.Module):
 
 
 class SplineKAN(nn.Module):
-    """Five uniform intervals on [-1, 1], degree three, edge-specific coefficients."""
+    """Fixed grid for the cognitive tasks. Transformer runs use standard_kan.spline_ffn."""
 
     def __init__(self, inputs, width):
         super().__init__()
@@ -122,6 +124,8 @@ CONDITIONED = {"active-dendrites", "film"}
 
 
 class NeuronSequence(nn.Module):
+    """Cognitive tasks supply a visible rule cue as part of the initial observation."""
+
     def __init__(self, inputs, context, hidden, outputs, kind):
         super().__init__()
         self.kind = kind

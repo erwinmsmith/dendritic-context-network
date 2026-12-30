@@ -242,3 +242,26 @@ Choose a fresh output directory for each run. The trainer uses CUDA when availab
 The learning rate halves on a validation plateau. Once it reaches $3\times10^{-6}$ and the minimum step count has elapsed, training stops after 12 validation checks without a relative improvement greater than 0.1%. By default there is no fixed step cap. Use `--steps` to impose a cap and `--eval-batches` only for short execution checks.
 
 The trainer restores the checkpoint with the lowest validation loss from `best.pt` and writes test metrics to `summary.json`. For images, `benchmarks.quality` separately computes FID and KID and saves a sample grid. The [dataset guide](docs/datasets.md) specifies the reference samples, feature extractor, and sampling procedure.
+
+### Single-input Transformer baselines
+
+Use `--model swiglu` or `--model spline-kan` with the same trainer. The default is `dcn`. The following examples run one seed. For the six-seed comparison, run seeds 0 through 5 in separate directories for each model and dataset.
+
+```bash
+python -m benchmarks.train story_rules --model swiglu --seed 0 --out runs/story_rules-swiglu-s0
+python -m benchmarks.train cifar10 --model spline-kan --seed 0 --out runs/cifar10-spline-kan-s0
+python -m benchmarks.quality runs/cifar10-spline-kan-s0
+```
+
+In every block both baselines receive a single tensor $X$. In the language model, $X$ is the normalized post-attention residual. In the DiT, $X$ also includes the usual adaptive normalization from class and time. The attention output enters the FFN only through the residual. Both baselines use ordinary patch embeddings for images and zero embedding dropout for language.
+
+| FFN | Width | Computation |
+|---|---:|---|
+| [SwiGLU](benchmarks/neuron_baselines.py) | 523 | Two bias-free projections of the same $X$, a SiLU gate, elementwise multiplication and a bias-free output projection |
+| [Spline KAN](benchmarks/standard_kan.py) | 87 | Two spline layers, $128 \to 87 \to 128$, with a SiLU term and eight cubic B-spline coefficients per edge |
+
+Spline KAN starts with five uniform intervals. Every 200 steps through step 2,000, it updates each grid from the current training batch using 98% empirical quantiles and 2% uniform spacing. A least-squares change of basis refits the spline coefficients and resets their optimizer moments. Evaluation and sampling use the knots saved in the checkpoint. CUDA uses the Triton implementation when available. CPU uses the PyTorch recurrence.
+
+For cached text generation, pass the restored single-input model in evaluation mode directly to `TokenCache`. Only the attention keys and values need caching. The `optimize` conversion above is specific to DCN.
+
+The cognitive and permuted-MNIST benchmarks have a different input protocol. Their visible task cue is part of the initial observation. These sequence models retain that cue at the input and use the fixed-grid spline control in the cognitive comparisons.

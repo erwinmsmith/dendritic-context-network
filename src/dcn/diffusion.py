@@ -8,6 +8,16 @@ from torch import nn
 from .transformer import TransformerBlock
 
 
+def _unpatchify(patches, patch):
+    b, _, size = patches.shape
+    grid = 32 // patch
+    return (
+        patches.reshape(b, grid, grid, patch, patch, size // (patch * patch))
+        .permute(0, 5, 1, 3, 2, 4)
+        .reshape(b, -1, 32, 32)
+    )
+
+
 class PatchNoisePrior(nn.Module):
     """Fixed local Gaussian reference for predicting the residual in noise space."""
 
@@ -41,13 +51,7 @@ class PatchNoisePrior(nn.Module):
         return image.reshape(b, c, h // p, p, w // p, p).permute(0, 2, 4, 3, 5, 1).reshape(b, -1, p * p * c)
 
     def image(self, patches):
-        b, _, size = patches.shape
-        p, grid = self.patch, 32 // self.patch
-        return (
-            patches.reshape(b, grid, grid, p, p, size // (p * p))
-            .permute(0, 5, 1, 3, 2, 4)
-            .reshape(b, -1, 32, 32)
-        )
+        return _unpatchify(patches, self.patch)
 
     def encode(self, noisy, timestep):
         obs = self.patches(noisy).to(self.whiten.dtype)
@@ -58,10 +62,19 @@ class PatchNoisePrior(nn.Module):
 
 
 class TinyDiffusionTransformer(nn.Module):
-    """Class-conditional DiT for 32x32 images. Output is an estimate of epsilon."""
+    """Class-conditional DiT. Single-input FFNs use ordinary, unconditioned patch projections."""
 
     def __init__(
-        self, width=128, layers=4, heads=4, classes=10, channels=3, diffusion_steps=100, hidden=512
+        self,
+        width=128,
+        layers=4,
+        heads=4,
+        classes=10,
+        channels=3,
+        diffusion_steps=100,
+        hidden=512,
+        *,
+        ffn_factory=None,
     ):
         super().__init__()
         patch = 4
@@ -70,13 +83,16 @@ class TinyDiffusionTransformer(nn.Module):
         if channels not in (1, 3) or classes < 1:
             raise ValueError("Expected one/three channels and positive class count")
         self.width, self.patch, self.channels, self.classes = width, patch, channels, classes
-        self.prior = PatchNoisePrior(patch, channels, diffusion_steps)
+        self.prior = PatchNoisePrior(patch, channels, diffusion_steps) if ffn_factory is None else None
         self.patch_embed = nn.Conv2d(channels, width, kernel_size=patch, stride=patch)
         self.position = nn.Parameter(torch.zeros(1, (32 // patch) ** 2, width))
         self.time = nn.Sequential(nn.Linear(width, width), nn.SiLU(), nn.Linear(width, width))
         self.label = nn.Embedding(classes, width)
         self.blocks = nn.ModuleList(
-            [TransformerBlock(width, heads, causal=False, hidden=hidden) for _ in range(layers)]
+            [
+                TransformerBlock(width, heads, causal=False, hidden=hidden, ffn_factory=ffn_factory)
+                for _ in range(layers)
+            ]
         )
         self.norm = nn.LayerNorm(width, elementwise_affine=False)
         self.final_condition = nn.Sequential(nn.SiLU(), nn.Linear(width, 2 * width))
@@ -92,7 +108,8 @@ class TinyDiffusionTransformer(nn.Module):
         time_token = self.time(torch.cat((phase.cos(), phase.sin()), -1).to(self.time[0].weight.dtype))
         label_token = self.label(labels)
         context = time_token + label_token
-        noisy, skip = self.prior.encode(noisy, timestep)
+        if self.prior is not None:
+            noisy, skip = self.prior.encode(noisy, timestep)
         h = (
             self.patch_embed(noisy.to(self.patch_embed.weight.dtype)).flatten(2).transpose(1, 2)
             + self.position
@@ -103,6 +120,8 @@ class TinyDiffusionTransformer(nn.Module):
         h = h[:, 2:]
         shift, scale = self.final_condition(context).unsqueeze(1).chunk(2, -1)
         pixels = self.readout(self.norm(h) * (1 + scale) + shift)
+        if self.prior is None:
+            return _unpatchify(pixels, self.patch)
         return self.prior.decode(pixels, timestep, skip)
 
 

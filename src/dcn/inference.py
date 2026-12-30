@@ -156,6 +156,10 @@ def optimize(
         raise TypeError("Expected a TinyLanguageModel or TinyDiffusionTransformer")
     if not all(isinstance(b, TransformerBlock) for b in model.blocks):
         raise ValueError("Pass the original model to optimize, before any inference conversion")
+    if any(b.single_input for b in model.blocks):
+        raise ValueError(
+            "DCN optimizations require DCN blocks. Use single-input models directly in eval mode."
+        )
     if backend == "decode" and not isinstance(model, TinyLanguageModel):
         raise ValueError("The decode backend requires a TinyLanguageModel")
     device = model.position.device
@@ -185,9 +189,13 @@ class TokenCache:
 
     def __init__(self, model: TinyLanguageModel):
         if not isinstance(model, TinyLanguageModel) or not all(
-            isinstance(b, _InferenceBlock) and b.backend in ("packed", "decode") for b in model.blocks
+            (isinstance(b, _InferenceBlock) and b.backend in ("packed", "decode"))
+            or (isinstance(b, TransformerBlock) and b.single_input)
+            for b in model.blocks
         ):
-            raise ValueError("Use a TinyLanguageModel converted with 'packed' or 'decode'")
+            raise ValueError(
+                "Use a single-input TinyLanguageModel or a DCN converted with 'packed' or 'decode'"
+            )
         self.model = model
         self.clear()
 
@@ -231,6 +239,11 @@ class TokenCache:
                 q, keys[:, :, :end], values[:, :, :end], is_causal=start == 0
             )
             attention = block.attn.proj(attended.transpose(1, 2).reshape(batch, n, width))
+            if isinstance(block, TransformerBlock):
+                # A tokenwise FFN only needs the attention KV cache.
+                h = block.text_residual(h, attention)
+                layers.append((kv, None))
+                continue
             y, states = block.text_ffn(h, attention, previous)
             h = h + attention + y
             # Clone the prefix tail so the cache never holds the complete scan.
